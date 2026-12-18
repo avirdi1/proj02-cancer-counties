@@ -1,0 +1,341 @@
+---
+title: "Does unhealthy behavior mean more cancer in U.S. counties?"
+author: "Anmol Virdi"
+date: "December 2026"
+bibliography: references.bib
+format:
+  pdf:
+    echo: false
+    fontsize: 11pt
+    geometry:
+      - margin=1in
+    fig-pos: "H"
+  html:
+    echo: true
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(gtsummary)
+library(tidymodels)
+library(car)
+library(patchwork)
+
+theme_set(theme_bw())
+
+counties <- read_rds("data/counties_clean.rds")
+```
+
+# Introduction
+
+If you ran a county health department with a small budget, which health behavior would you spend your prevention money on? That is a real decision these departments have to make. Cancer affects a lot of adults and usually means years of treatment and follow up care. Knowing which community level factors go along with higher cancer prevalence could help a department decide where that money should go.
+
+My research question is: **Is a county's cancer prevalence associated with its smoking, obesity, and physical inactivity rates?**
+
+Going in, I expected counties with more smoking, obesity, and inactivity to have more cancer. In my proposal I also mentioned that the link might be weaker than expected, because cancer prevalence counts everyone who has ever been diagnosed and is still alive. So it counts survivors, not new cases. That ended up mattering a lot. If I can show which behaviors move with cancer prevalence, and also what this measure can and can't tell a health department, it can help them avoid putting money in the wrong place.
+
+# Data source
+
+The data comes from the CDC's PLACES project, county data in GIS friendly format, 2025 release [@places2025]. I downloaded the CSV straight from data.cdc.gov, and since it is government data it is public domain. One row is one U.S. county. The file has 3,143 counties and over 200 columns, but I only use 8 of them.
+
+PLACES is run by the CDC along with the Robert Wood Johnson Foundation and the CDC Foundation. The point of it is to give local health departments health estimates for small areas, because most national surveys are too small to give a number for every county [@placesmethod]. The estimates start from the Behavioral Risk Factor Surveillance System (BRFSS), which is a yearly phone survey of adults. Then the CDC uses a model (multilevel regression and poststratification) that combines the survey answers with Census population data to estimate a value for each county. This means **these are model based estimates and not direct counts**. A county's number is partly a prediction based on its age, sex, and race makeup, not just on what people there said.
+
+The variables I use are:
+
+- `cancer`: age adjusted percent of adults who have ever been told they have cancer, not counting skin cancer other than melanoma (response)
+- `smoking`: age adjusted percent of adults who currently smoke cigarettes
+- `obesity`: age adjusted percent of adults with obesity (BMI of 30 or more)
+- `inactivity`: age adjusted percent of adults with no leisure time physical activity in the past month
+- `region`: Census region, made from the state (Midwest, Northeast, South, West)
+- `total_population`: county population, used for description only
+
+In terms of reliability and validity, the data seem **reliable**. The CDC uses the same survey and method for every county every year, and it gives a confidence interval with each estimate. **Validity** is the bigger concern. The cancer question asks if someone has *ever* been told they had cancer, so it really measures people who were diagnosed and survived, not how much cancer actually develops. That depends a lot on screening and treatment. Also, every estimate starts as a self reported survey answer and then goes through a model, so small rural counties with only a few survey responses depend more on the model than on what people there actually said.
+
+# Data preparation
+
+All cleaning is in `data_management.qmd`. The main steps were:
+
+1. **Kept the 8 columns I need** and used `clean_names()` to make the names lowercase. I renamed the four health measures (for example `CSMOKING_AdjPrev` to `smoking`) so the code is easier to read. I used the age adjusted version of every measure so that a county with a lot of older people doesn't look like it has more cancer just because older people are more likely to have had cancer.
+2. **Made `region`** with `case_when()` from the state abbreviation, using the four Census regions. Region is in the model so the behaviors aren't just picking up differences between parts of the country, like the South versus the Midwest.
+3. **Dropped missing values.** 187 counties had no values for any of the four health measures. All of them were in Kentucky (120) and Pennsylvania (67), because the CDC didn't release estimates for those states in this version. Since the response is missing for those rows, there's nothing to model, so I removed them with `filter()`. That left **2,956 counties** with no other missing values.
+4. **Saved the clean data** as an `.rds` file so this report can read it in with the variable types kept the same.
+
+# Analysis methods
+
+I used **multiple linear regression**:
+
+$$
+\text{cancer} = \beta_0 + \beta_1\,\text{smoking} + \beta_2\,\text{obesity} + \beta_3\,\text{inactivity} + \beta_4\,\text{region} + \varepsilon
+$$
+
+Linear regression makes sense here because the response is a number (a percent), and I want to know how much cancer prevalence changes with each behavior while the other behaviors and region stay the same. Region is categorical, so R turns it into indicator variables with the Midwest as the baseline.
+
+To check the model I:
+
+- split the counties into an 80% training set and a 20% test set with `initial_split()` (`set.seed(385)`), fit the model on the training set only, and measured the prediction error (RMSE) on the test set,
+- looked at $R^2$ and adjusted $R^2$,
+- made a residuals vs. fitted plot and a normal QQ plot to check the linear model conditions,
+- used `vif()` from the `car` package to check for multicollinearity, since smoking, obesity, and inactivity tend to go up together.
+
+Before modeling, I looked at each variable on its own (a `tbl_summary()` table, histograms, and a bar chart), and then at how cancer relates to each predictor (scatterplots with trend lines, boxplots by region, and a correlation table).
+
+# Results
+
+## Univariate summaries
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary of the 2,956 counties in the analysis. Health measures are age adjusted percents of adults."
+counties |>
+  select(cancer, smoking, obesity, inactivity, total_population, region) |>
+  tbl_summary(
+    statistic = list(all_continuous() ~ "{median} ({p25}, {p75})"),
+    digits = list(total_population ~ 0),
+    label = list(
+      cancer ~ "Cancer (%)",
+      smoking ~ "Current smoking (%)",
+      obesity ~ "Obesity (%)",
+      inactivity ~ "No leisure time physical activity (%)",
+      total_population ~ "Total population",
+      region ~ "Census region"
+    )
+  ) |>
+  bold_labels()
+```
+
+The typical county has about 7% of adults who have had cancer, 16% who smoke, 38% with obesity, and 27% who get no leisure time exercise. Population is very skewed. The median county has about 26,000 people, but the biggest has millions, which is why I don't use population as a predictor. The South and Midwest have the most counties since they have a lot of small counties. The Northeast only has 151, partly because Pennsylvania got dropped.
+
+```{r}
+#| label: fig-hist
+#| fig-cap: "Distributions of the four health measures across counties."
+#| fig-width: 7
+#| fig-height: 4.6
+counties |>
+  pivot_longer(cancer:inactivity, names_to = "measure", values_to = "pct") |>
+  mutate(measure = factor(measure,
+    levels = c("cancer", "smoking", "obesity", "inactivity"),
+    labels = c("Cancer", "Current smoking", "Obesity", "No leisure time activity"))) |>
+  ggplot(aes(x = pct)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  facet_wrap(~ measure, scales = "free") +
+  labs(x = "Age adjusted percent of adults", y = "Number of counties")
+```
+
+@fig-hist shows the shapes. Cancer is left skewed. Most counties are between about 6.5% and 7.5%, but there is a tail of counties down around 4 to 5%. When I looked at those, the lowest 8 were all in South Texas near the border (Starr, Maverick, Zavala, Hidalgo, and others). Smoking is right skewed, with a few counties above 30%. Obesity and inactivity are both pretty symmetric.
+
+```{r}
+#| label: fig-region
+#| fig-cap: "Number of counties in each Census region."
+#| fig-width: 5
+#| fig-height: 2.8
+ggplot(counties, aes(x = region)) +
+  geom_bar(fill = "steelblue") +
+  labs(x = "Census region", y = "Number of counties")
+```
+
+## Bivariate comparisons
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: "Cancer prevalence against each behavior. The red line is a simple linear fit."
+#| fig-width: 7.5
+#| fig-height: 3.6
+counties |>
+  pivot_longer(smoking:inactivity, names_to = "predictor", values_to = "pct") |>
+  mutate(predictor = factor(predictor,
+    levels = c("smoking", "obesity", "inactivity"),
+    labels = c("Current smoking (%)", "Obesity (%)", "No leisure time activity (%)"))) |>
+  ggplot(aes(x = pct, y = cancer)) +
+  geom_point(alpha = 0.2, size = 0.8) +
+  geom_smooth(method = "lm", color = "red", se = FALSE) +
+  facet_wrap(~ predictor, scales = "free_x") +
+  labs(x = NULL, y = "Cancer (%)")
+```
+
+```{r}
+#| label: tbl-cor
+#| tbl-cap: "Correlations between the response and the three predictors."
+counties |>
+  select(Cancer = cancer, Smoking = smoking, Obesity = obesity,
+         Inactivity = inactivity) |>
+  cor() |>
+  round(2) |>
+  knitr::kable()
+```
+
+This is where the results went against what I expected. In @fig-scatter and @tbl-cor, **all three behaviors have a negative correlation with cancer prevalence**. Smoking is basically flat (r = -0.11), obesity is weakly negative (r = -0.27), and inactivity is moderately negative (r = -0.55). So counties where more adults are inactive actually have *fewer* adults who have ever had cancer. Honestly, that was the opposite of what I thought I would see.
+
+The table also shows that the three predictors are strongly correlated with each other (0.71 to 0.76). Counties that smoke more also tend to have more obesity and inactivity. That overlap makes it so that it's harder for a model to separate their effects.
+
+```{r}
+#| label: fig-box
+#| fig-cap: "Cancer prevalence by Census region."
+#| fig-width: 5.5
+#| fig-height: 3
+ggplot(counties, aes(x = region, y = cancer)) +
+  geom_boxplot(fill = "lightblue") +
+  labs(x = "Census region", y = "Cancer (%)")
+```
+
+@fig-box shows that the regions are different. The Northeast and Midwest have the highest medians (7.4% and 7.3%), and the South has the lowest (6.8%) with the most low outliers, which are mostly the Texas border counties. This is why region is worth controlling for.
+
+## Model
+
+```{r}
+#| label: split-fit
+set.seed(385)
+counties_split <- initial_split(counties, prop = 0.8)
+train <- training(counties_split)
+test  <- testing(counties_split)
+
+cancer_fit <- linear_reg() |>
+  set_engine("lm") |>
+  fit(cancer ~ smoking + obesity + inactivity + region, data = train)
+
+# save the estimates so the text below uses the real numbers
+b <- tidy(cancer_fit) |>
+  select(term, estimate) |>
+  deframe()
+```
+
+```{r}
+#| label: tbl-model
+#| tbl-cap: "Multiple linear regression for cancer prevalence, fit on the training set (n = 2,364). Midwest is the baseline region."
+tbl_regression(
+  cancer_fit$fit,
+  label = list(
+    smoking ~ "Current smoking (%)",
+    obesity ~ "Obesity (%)",
+    inactivity ~ "No leisure time activity (%)",
+    region ~ "Census region"
+  ),
+  estimate_fun = label_style_number(digits = 3)
+) |>
+  bold_p()
+```
+
+@tbl-model shows the fitted model. Holding the other variables constant:
+
+- **Inactivity**: a county with 1 percentage point more inactive adults is predicted to have about **`r abs(round(b[["inactivity"]], 2))` points lower** cancer prevalence. This is the strongest effect.
+- **Smoking**: a county with 1 percentage point more smokers is predicted to have about **`r round(b[["smoking"]], 2)` points higher** cancer prevalence. This flipped from the scatterplot. Smoking and inactivity usually go together, so in the scatterplot inactivity's effect was hiding smoking's. Once you compare counties with the *same* inactivity, the ones that smoke more do have more cancer.
+- **Obesity**: the slope is about `r round(b[["obesity"]], 3)`, which is so close to zero that it basically doesn't matter in real life, even though the p value is small because the sample is so big.
+- **Region**: compared to a Midwest county with the same behaviors, a Western county is predicted about `r abs(round(b[["regionWest"]], 2))` points lower and a Southern county about `r abs(round(b[["regionSouth"]], 2))` points lower. The Northeast isn't clearly different from the Midwest (its confidence interval includes 0).
+
+The intercept (about `r round(b[["(Intercept)"]], 1)`%) is the prediction for a Midwest county with 0% smoking, obesity, and inactivity. That's way outside the data, so it doesn't really mean anything on its own.
+
+```{r}
+#| label: fit-stats
+fit_stats <- glance(cancer_fit$fit)
+
+train_pred <- augment(cancer_fit, new_data = train)
+test_pred  <- augment(cancer_fit, new_data = test)
+
+rmse_train <- rmse(train_pred, truth = cancer, estimate = .pred)$.estimate
+rmse_test  <- rmse(test_pred, truth = cancer, estimate = .pred)$.estimate
+
+tibble(
+  Measure = c("R squared", "Adjusted R squared", "RMSE (training set)",
+              "RMSE (test set)", "SD of cancer (test set)"),
+  Value = c(fit_stats$r.squared, fit_stats$adj.r.squared,
+            rmse_train, rmse_test, sd(test$cancer))
+) |>
+  knitr::kable(digits = 3, caption = "How well the model fits.")
+```
+
+```{r}
+#| label: vif
+vif(cancer_fit$fit) |>
+  as.data.frame() |>
+  rownames_to_column("Variable") |>
+  knitr::kable(digits = 2, caption = "Variance inflation factors (GVIF for region).")
+```
+
+**How well does it fit?** The model explains about **`r round(100 * fit_stats$r.squared)`%** of the variation in county cancer prevalence ($R^2$ = `r round(fit_stats$r.squared, 3)`). On the 20% of counties that were held out, the predictions were off by about **`r round(rmse_test, 2)` percentage points** on average (RMSE). That's close to the training RMSE of `r round(rmse_train, 2)`, so the model isn't overfitting. For comparison, cancer prevalence in the test set has a standard deviation of `r round(sd(test$cancer), 2)`, so the model does a lot better than just guessing the average. Still, that's a real amount of error when most counties are between 6.5% and 7.5%.
+
+The VIFs are roughly between 3 and 4. They're under the usual cutoff of 5, so the coefficients aren't super unstable, but there is still real overlap between the three behaviors. That overlap is why smoking's sign can flip once inactivity is in the model.
+
+```{r}
+#| label: fig-resid
+#| fig-cap: "Model diagnostics. Left: residuals vs. fitted values. Right: normal QQ plot of residuals."
+#| fig-width: 7.5
+#| fig-height: 3.6
+fit_aug <- augment(cancer_fit$fit)
+
+p_resid <- ggplot(fit_aug, aes(x = .fitted, y = .resid)) +
+  geom_point(alpha = 0.2, size = 0.8) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  geom_smooth(se = FALSE, color = "blue") +
+  labs(x = "Predicted cancer (%)", y = "Residual")
+
+p_qq <- ggplot(fit_aug, aes(sample = .resid)) +
+  stat_qq(alpha = 0.3, size = 0.8) +
+  stat_qq_line(color = "red") +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles")
+
+p_resid + p_qq
+```
+
+The diagnostics in @fig-resid show that the model isn't perfect. The residuals are centered around 0 in the middle, but the blue smooth bends down at both ends. For the counties with the lowest predicted values, the residuals are mostly negative, which means the model predicts too high there. It also bends down at the top end, where cancer prevalence seems to hit a ceiling around 8%. The QQ plot follows the line in the middle but has a long lower tail. That comes from the group of counties with really low cancer prevalence (mostly South Texas) that the behaviors don't explain. So the linearity and normality conditions are only roughly met. The coefficients are still useful for describing the overall pattern, but I wouldn't trust the p values or predictions as much for the extreme counties.
+
+```{r}
+#| label: fig-pred
+#| fig-cap: "Predicted vs. actual cancer prevalence for the 592 test counties. Points on the dashed line were predicted exactly."
+#| fig-width: 5
+#| fig-height: 3.6
+test_pred |>
+  ggplot(aes(x = cancer, y = .pred, color = region)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(x = "Actual cancer (%)", y = "Predicted cancer (%)", color = "Region")
+```
+
+@fig-pred shows the same thing on the counties that were held out. Most points are close to the dashed line between about 6.5% and 7.5%. But the counties with the lowest actual cancer prevalence (mostly in the South) are predicted too high, so they sit above the line, and the highest counties are predicted a little too low. The model pulls its predictions toward the middle, so it works best for typical counties and worst for unusual ones.
+
+# Conclusion
+
+Yes, a county's cancer prevalence is associated with its health behaviors, but mostly not in the direction I expected. Counties with more physical inactivity have *lower* cancer prevalence, and that is the strongest relationship in the data. Smoking only goes with higher cancer prevalence after holding inactivity, obesity, and region constant. Obesity has pretty much no relationship once the other variables are in the model. Together with region, the behaviors explain about `r round(100 * fit_stats$r.squared)`% of the variation between counties.
+
+So why would healthier counties have more cancer? I think the main reason is the one I brought up in the proposal. Cancer prevalence counts survivors. Counties with more active, healthier, and probably wealthier people likely also have more screening, more diagnoses, and people who live longer after a diagnosis, so more people there "have ever had cancer." This analysis can't prove that explanation, it only shows the pattern. But it does mean that **cancer prevalence is not a good measure of cancer risk** in a county.
+
+# Recommendations
+
+For a county health department, my recommendation is:
+
+1. **Don't use cancer prevalence to decide which behaviors to target, or to measure whether a prevention program worked.** If you just looked at this data quickly, you might think inactive counties are "doing fine" on cancer, and that would be the wrong conclusion. Low prevalence could mean less screening and diagnosis, not less cancer.
+2. **Smoking is still a reasonable priority.** It's the only behavior with a positive association once the others are held constant. I'm only moderately confident in that from this model, since the effect only shows up after adjusting for predictors that overlap. The stronger reason to focus on smoking comes from outside this analysis, since smoking is a well known cause of many cancers.
+3. **Use cancer incidence (new cases) or death rates** from cancer registries for this kind of decision. That data would actually answer the question the department cares about.
+
+For prediction, if a department wanted to estimate a county's cancer prevalence from its behaviors, this model would usually get within about `r round(rmse_test, 1)` percentage points. I wouldn't use it outside the range of the data though, or for Kentucky and Pennsylvania counties, since they weren't in it.
+
+# Limitations
+
+- **Survivor bias in the response.** The response measures people living after a cancer diagnosis, not cancer risk. This is the biggest validity problem, and it limits what the model can say about prevention.
+- **Model based estimates.** PLACES numbers are predicted from BRFSS surveys and Census demographics, not counted directly. Counties with similar demographics will get similar estimates partly because of how the model was built, which could create or hide relationships. I also didn't use the CDC's confidence intervals for each county in my model.
+- **Self reported data.** Smoking, weight, exercise, and cancer history are all self reported in a phone survey, so they could be under or over reported.
+- **Ecological fallacy.** These are county averages, so they don't say anything about individual people. The data doesn't show that inactive *people* get less cancer.
+- **Missing states.** Kentucky and Pennsylvania are not included, so results may not apply to them.
+- **Missing variables.** Income, insurance, screening rates, age, and race and ethnicity aren't in the model. These probably explain a lot of the pattern, especially for the Texas border counties. The model also can't tell us cause and effect.
+- **Counties aren't independent.** Counties in the same state share policies and the same BRFSS sample, so the standard errors are probably too small.
+
+If I did this again, I would add the PLACES screening variables (mammogram and colon cancer screening) and Census income data, and switch the response to cancer incidence from the CDC and NCI State Cancer Profiles.
+
+# Ethics and privacy
+
+The data is public and at the county level, so there are no individual records and no personal information. The CDC already protects the people who answered the survey by only releasing modeled estimates, not their actual answers. I also kept the raw data out of GitHub like the assignment asked.
+
+The bigger ethical issue is how the results could be misused. The counties with the lowest cancer prevalence are mostly rural counties along the Texas and Mexico border. What if someone read this as "these counties don't have a cancer problem" and moved funding away from them? That could make health inequality worse, especially if their low numbers really come from having less access to screening and care. That's why my recommendation says not to use prevalence for funding decisions. I also tried not to call any county "unhealthy," because these are modeled averages and labeling a community like that can be stigmatizing.
+
+# AI disclosure
+
+In my proposal I said I would use Claude to help plan the project, debug my code, and grammar check my writing. That is how I used it. Claude helped me lay out a plan for the steps of the project, helped when my code had errors, and checked my writing for grammar. The analysis, code, and interpretations are my own. This matches my proposal, so nothing really changed. No private data was shared, since the data is public.
+
+# References
+
+::: {#refs}
+:::

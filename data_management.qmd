@@ -2,6 +2,9 @@
 title: "Data Management"
 author: "Anmol Virdi"
 format: pdf
+execute:
+  warning: false
+  message: false
 ---
 
 ## Import
@@ -9,8 +12,9 @@ format: pdf
 The data are the CDC PLACES county data (GIS friendly format), 2025 release. The file is downloaded into `data/`, which is listed in `.gitignore` so it is not pushed to GitHub.
 
 ```{r}
-#| message: false
+#| label: import
 library(tidyverse)
+library(janitor)
 
 dir.create("data", showWarnings = FALSE)
 file_path <- "data/places_county_2025.csv"
@@ -27,11 +31,84 @@ places <- read_csv(file_path)
 
 ## Glimpse
 
-The full file has over 200 columns, so this shows only the variables used in the proposal.
+The full file has over 200 columns, so this shows only the variables used in the project.
 
 ```{r}
+#| label: glimpse-raw
 places |>
   select(StateAbbr, CountyName, CountyFIPS, TotalPopulation,
          CANCER_AdjPrev, CSMOKING_AdjPrev, OBESITY_AdjPrev, LPA_AdjPrev) |>
   glimpse()
 ```
+
+## Clean names and keep the variables I need
+
+`clean_names()` makes every column lowercase snake case. Then I keep the 8 columns from my data dictionary and give the four health measures shorter names so the code is easier to read. All four are the age adjusted versions, so counties with older populations don't look worse just because of age.
+
+```{r}
+#| label: select
+counties <- places |>
+  clean_names() |>
+  select(state_abbr, county_name, county_fips, total_population,
+         cancer     = cancer_adj_prev,
+         smoking    = csmoking_adj_prev,
+         obesity    = obesity_adj_prev,
+         inactivity = lpa_adj_prev)
+```
+
+## Make a Region variable
+
+I used the four U.S. Census regions. DC is grouped with the South like the Census does.
+
+```{r}
+#| label: region
+northeast <- c("CT", "ME", "MA", "NH", "RI", "VT", "NJ", "NY", "PA")
+midwest   <- c("IL", "IN", "MI", "OH", "WI", "IA", "KS", "MN", "MO",
+               "NE", "ND", "SD")
+south     <- c("DE", "DC", "FL", "GA", "MD", "NC", "SC", "VA", "WV",
+               "AL", "KY", "MS", "TN", "AR", "LA", "OK", "TX")
+
+counties <- counties |>
+  mutate(region = case_when(
+    state_abbr %in% northeast ~ "Northeast",
+    state_abbr %in% midwest   ~ "Midwest",
+    state_abbr %in% south     ~ "South",
+    TRUE                      ~ "West"
+  ),
+  region = factor(region, levels = c("Midwest", "Northeast", "South", "West")))
+
+counties |> count(region)
+```
+
+Every state not in the first three lists is in the West (AK, AZ, CA, CO, HI, ID, MT, NM, NV, OR, UT, WA, WY), which is what we want.
+
+## Missing values
+
+```{r}
+#| label: missing
+colSums(is.na(counties))
+
+counties |>
+  filter(is.na(cancer)) |>
+  count(state_abbr)
+```
+
+187 counties are missing all four health measures, not only cancer. They are all of Kentucky (120) and Pennsylvania (67). The CDC did not release PLACES estimates for those two states in this version. Since the response is missing, these rows can't be used in the model, so I drop them. That leaves 2,956 counties. Dropping them also means one Northeast state (Pennsylvania) and one Southern state (Kentucky) are not part of the results.
+
+```{r}
+#| label: drop-missing
+counties <- counties |>
+  filter(!is.na(cancer))
+
+nrow(counties)
+sum(!complete.cases(counties))
+```
+
+## Save the clean data
+
+```{r}
+#| label: save
+write_rds(counties, "data/counties_clean.rds")
+```
+
+`report.qmd` reads `data/counties_clean.rds`, so this file needs to be rendered first.
